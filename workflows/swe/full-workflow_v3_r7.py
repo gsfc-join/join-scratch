@@ -76,6 +76,10 @@ import os
 import boto3
 import time
 
+import getpass
+import requests
+from datetime import datetime, timezone
+
 import icechunk
 import fsspec
 
@@ -128,27 +132,291 @@ CEDA_URL = "https://dap.ceda.ac.uk/"
 import boto3
 import os
 
-def _check_sliderule_availability(domain: str = "slideruleearth.io", verbose: bool = True) -> bool:
+# =============================================================================
+# NEW: GitHub Personal Access Token (PAT) management for unattended
+# SlideRule Earth authentication.
+# ...
+# =============================================================================
+
+_SLIDERULE_DOMAIN = "slideruleearth.io"
+_GITHUB_PAT_FILE = "/home/jovyan/github_pat"  # checked before prompting interactively
+
+_github_pat_cache = {"token": None, "expires_at": None}
+
+_AUTH_ERROR_PATTERNS = (
+    "401", "unauthorized", "authentication", "forbidden", "invalid token",
+    "bad credentials", "token expired", "expired token",
+)
+
+# =============================================================================
+# NEW: GitHub Personal Access Token (PAT) management for unattended
+# SlideRule Earth authentication.
+# ...
+# =============================================================================
+
+_SLIDERULE_DOMAIN = "slideruleearth.io"
+_GITHUB_PAT_FILE = "/home/jovyan/github_pat"  # checked before prompting interactively
+
+_github_pat_cache = {"token": None, "expires_at": None}
+
+_AUTH_ERROR_PATTERNS = (
+    "401", "unauthorized", "authentication", "forbidden", "invalid token",
+    "bad credentials", "token expired", "expired token",
+)
+
+
+def _read_github_pat_file(path: str = _GITHUB_PAT_FILE) -> str | None:
+    """
+    Read a GitHub PAT from *path*, if it exists. Returns the stripped
+    token string, or None if the file doesn't exist, is empty, or can't
+    be read for any reason (permissions, etc. -- logged as a warning,
+    not a fatal error, since the caller falls back to interactive prompt).
+    """
+    p = Path(path)
+    if not p.exists():
+        return None
+    try:
+        token = p.read_text().strip()
+    except Exception as e:
+        log.warning(f"Could not read GitHub PAT file at {path}: {e}")
+        return None
+
+    if not token:
+        log.warning(f"GitHub PAT file at {path} exists but is empty.")
+        return None
+
+    # Best-effort permission check -- warn (don't fail) if the file is
+    # readable by group/other, since it contains a live credential.
+    try:
+        mode = p.stat().st_mode
+        if mode & 0o077:
+            log.warning(
+                f"GitHub PAT file at {path} is readable by group/other "
+                f"(mode={oct(mode & 0o777)}). Consider `chmod 600 {path}` "
+                "to restrict access to this credential."
+            )
+    except Exception:
+        pass  # permission check is best-effort only
+
+    return token
+
+
+def _validate_github_pat(token: str):
+    """
+    Validate *token* against the GitHub API and, if possible, determine
+    its expiration time.
+    ...
+    """
+    try:
+        resp = requests.get(
+            "https://api.github.com/user",
+            headers={"Authorization": f"token {token}"},
+            timeout=15,
+        )
+    except requests.RequestException as e:
+        log.warning(
+            f"Could not reach GitHub API to validate the PAT ({e}); "
+            "accepting the token unvalidated (expiration will only be "
+            "detected when a SlideRule call actually fails)."
+        )
+        return None
+
+    if resp.status_code == 401:
+        raise ValueError("GitHub rejected this personal access token (401 Unauthorized).")
+    try:
+        resp.raise_for_status()
+    except requests.HTTPError as e:
+        raise ValueError(f"GitHub rejected this personal access token ({e}).")
+
+    expiry_header = resp.headers.get("github-authentication-token-expiration")
+    if expiry_header:
+        try:
+            expires_at = datetime.strptime(
+                expiry_header, "%Y-%m-%d %H:%M:%S %Z"
+            ).replace(tzinfo=timezone.utc)
+            return expires_at
+        except ValueError:
+            log.warning(
+                f"Could not parse GitHub token expiration header value "
+                f"'{expiry_header}'; treating expiration as unknown."
+            )
+            return None
+    return None
+
+
+def get_github_pat(force_prompt: bool = False) -> str:
+    """
+    Return a cached GitHub PAT for unattended SlideRule authentication.
+
+    Resolution order (each step only runs if the previous one didn't
+    yield a still-valid token):
+      1. An already-cached, non-expired token (unless *force_prompt*).
+      2. The contents of _GITHUB_PAT_FILE ("/home/jovyan/github_pat"),
+         if that file exists and GitHub accepts the token in it.
+      3. An interactive, secure (getpass) prompt -- never echoed, never
+         passed as a CLI arg -- looped until a token GitHub accepts is
+         entered.
+
+    This is re-run (steps 2 then 3) whenever:
+      - no token has been obtained yet,
+      - the cached token's known expiration has passed, or
+      - *force_prompt* is True (e.g. called after a SlideRule call failed
+        with what looks like an authentication error).
+
+    The accepted token is cached in-process AND written to the
+    SLIDERULE_GITHUB_TOKEN environment variable, so both of SlideRule's
+    documented token-passing mechanisms stay in sync.
+    """
+    now = datetime.now(timezone.utc)
+    cached_token = _github_pat_cache["token"]
+    cached_expiry = _github_pat_cache["expires_at"]
+
+    still_valid = cached_token and (cached_expiry is None or now < cached_expiry)
+
+    if not force_prompt and still_valid:
+        return cached_token
+
+    if cached_token and cached_expiry and now >= cached_expiry:
+        log.info(
+            f"Cached GitHub personal access token expired at "
+            f"{cached_expiry.isoformat()}; re-checking file, then re-prompting if needed."
+        )
+    elif force_prompt and cached_token:
+        log.info(
+            "A SlideRule call indicated the cached GitHub personal access "
+            "token is no longer valid; re-checking file, then re-prompting if needed."
+        )
+
+    # --- Step 2: try the PAT file before prompting interactively ---
+    file_token = _read_github_pat_file()
+    if file_token:
+        try:
+            expires_at = _validate_github_pat(file_token)
+        except ValueError as e:
+            log.warning(
+                f"GitHub PAT read from {_GITHUB_PAT_FILE} was rejected by GitHub "
+                f"({e}); falling back to interactive prompt."
+            )
+        else:
+            _github_pat_cache["token"] = file_token
+            _github_pat_cache["expires_at"] = expires_at
+            os.environ["SLIDERULE_GITHUB_TOKEN"] = file_token
+            if expires_at:
+                log.info(
+                    f"GitHub PAT loaded from {_GITHUB_PAT_FILE}; valid until "
+                    f"{expires_at.isoformat()}."
+                )
+            else:
+                log.info(
+                    f"GitHub PAT loaded from {_GITHUB_PAT_FILE}; GitHub did not "
+                    "report an expiration."
+                )
+            return file_token
+
+    # --- Step 3: interactive prompt (file missing, empty, or rejected) ---
+    while True:
+        print("=== GitHub Authentication for SlideRule Earth ===")
+        print(f"(No usable token found at {_GITHUB_PAT_FILE}; enter one manually.)")
+        token = getpass.getpass(
+            "Enter GitHub personal access token (classic) [input hidden]: "
+        ).strip()
+        if not token:
+            print("Error: token cannot be empty.")
+            continue
+        try:
+            expires_at = _validate_github_pat(token)
+        except ValueError as e:
+            print(f"Invalid token: {e}. Please try again.")
+            continue
+        break
+
+    _github_pat_cache["token"] = token
+    _github_pat_cache["expires_at"] = expires_at
+    os.environ["SLIDERULE_GITHUB_TOKEN"] = token
+
+    if expires_at:
+        log.info(
+            f"GitHub PAT accepted; will be treated as valid until "
+            f"{expires_at.isoformat()}."
+        )
+    else:
+        log.info(
+            "GitHub PAT accepted; GitHub did not report an expiration "
+            "(will only re-prompt if a SlideRule call later reports an "
+            "authentication failure)."
+        )
+
+    return token
+
+
+def _looks_like_auth_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(p in msg for p in _AUTH_ERROR_PATTERNS)
+
+def _reinit_sliderule_client(github_token: str, domain: str = _SLIDERULE_DOMAIN) -> None:
+    """
+    Re-authenticate the SlideRule client mid-run with a freshly-obtained
+    GitHub PAT. Calls sliderule.init() directly (not icesat2.init()),
+    since only sliderule.init()/create_session() accept github_token
+    in this installed sliderule-python version.
+    """
+    try:
+        sliderule.init(domain, verbose=False, rethrow=False, github_token=github_token)
+    except Exception as e:
+        log.warning(f"Could not re-initialize SlideRule client with refreshed GitHub PAT: {e}")
+
+
+def _sliderule_call_with_reauth(func, *args, max_retries: int = 1, **kwargs):
+    """
+    Call a SlideRule/icesat2 API function, ensuring a valid (non-expired)
+    GitHub PAT is cached/set first. If the call itself fails with what
+    looks like an authentication error (expired/invalid token), force a
+    fresh prompt for the PAT, re-initialize the SlideRule client, and
+    retry up to *max_retries* additional times before giving up.
+    """
+    attempts = 0
+    while True:
+        get_github_pat()  # ensures a cached, still-valid token is set (prompts if needed/expired)
+        try:
+            return func(*args, **kwargs)
+        except Exception as e:
+            if attempts < max_retries and _looks_like_auth_error(e):
+                log.warning(
+                    f"SlideRule call '{getattr(func, '__name__', func)}' failed with what "
+                    f"looks like an authentication error ({e}); re-prompting for a fresh "
+                    "GitHub personal access token."
+                )
+                new_token = get_github_pat(force_prompt=True)
+                _reinit_sliderule_client(new_token)
+                attempts += 1
+                continue
+            raise
+
+def _check_sliderule_availability(
+    domain: str = "slideruleearth.io",
+    verbose: bool = True,
+    github_token: str | None = None,
+) -> bool:
     """
     Pre-flight + actual initialization of the SlideRule client.
 
-    icesat2.init() (wrapping sliderule.init()) performs a version check
-    against the server and returns a bool indicating whether that check
-    succeeded, so this single call both validates connectivity AND
-    performs the one-time client initialization the workflow needs later
-    -- no separate init() call should be made elsewhere in the script.
-
-    rethrow=False (the default) means init() will not raise on failure;
-    it should just return False, which is what we rely on here. If a
-    truly unreachable server instead causes init() to hang rather than
-    fail fast, a socket timeout is applied as a safety net.
+    NOTE: Unlike earlier assumptions, icesat2.init() in this installed
+    sliderule-python version does NOT forward a 'github_token' kwarg
+    through to sliderule.init() -- it raises a TypeError if passed one.
+    Per SlideRule's documented unattended-auth flow, only
+    sliderule.init(github_token=...) and sliderule.create_session(
+    github_token=...) accept it directly. So when a token is supplied,
+    we call sliderule.init() directly instead of icesat2.init().
     """
     log.info(f"Checking SlideRule API server availability at {domain} (and initializing client)...")
     import socket
     old_timeout = socket.getdefaulttimeout()
     socket.setdefaulttimeout(30)
     try:
-        status = icesat2.init(domain, verbose=verbose, rethrow=False)
+        if github_token:
+            status = sliderule.init(domain, verbose=verbose, rethrow=False, github_token=github_token)
+        else:
+            status = icesat2.init(domain, verbose=verbose, rethrow=False)
     except Exception as e:
         log.warning(f"SlideRule API server check raised an exception: {e}")
         status = False
@@ -160,6 +428,7 @@ def _check_sliderule_availability(domain: str = "slideruleearth.io", verbose: bo
     else:
         log.warning("SlideRule API server version check failed -- server may be unavailable.")
     return bool(status)
+
 
 def refresh_aws_credentials():
     """Fetches fresh credentials from the boto3 session and injects them into the environment."""
@@ -1128,6 +1397,9 @@ def _regrid_icesat2(
         lons = pd.to_numeric(df_daily["lon"], errors="coerce").to_numpy(dtype=np.float64)
         lats = pd.to_numeric(df_daily["lat"], errors="coerce").to_numpy(dtype=np.float64)
         h_mean = pd.to_numeric(df_daily["h_mean"], errors="coerce").to_numpy(dtype=np.float64)
+
+        #Snow depth near the northern domain edge may include a small number of points up to ∼1° north of the US/Canada border, where the underlying USGS 
+        #3DEP source tile extends slightly past the border; this is expected behavior of the seamless DEM product's tiling grid, not a data error.
         
         # Unpack the list structure in mosaic.median
         if "mosaic.median" in df_daily.columns:
@@ -1140,6 +1412,43 @@ def _regrid_icesat2(
             # Apply unpacking, then coerce to float64
             dem_vals_unpacked = df_daily["mosaic.median"].apply(extract_val)
             dem_vals = pd.to_numeric(dem_vals_unpacked, errors="coerce").to_numpy(dtype=np.float64)
+
+            # --- NEW: mask out DEM "median" values that are actually a fill
+            # value (0.0) for points where zero valid DEM pixels were found
+            # within the sampling radius -- confirmed via mosaic.count,
+            # rather than assumed: for this dataset, 100% of points with
+            # mosaic.median == 0.0 also have mosaic.count == 0.0 (i.e. no
+            # real elevation of exactly 0m was involved; it's purely a
+            # "no data sampled" sentinel). Without this mask,
+            # h_mean - 0.0 produces spurious snow-depth values in the
+            # hundreds of meters (h_mean is height above the ellipsoid,
+            # not height above ground, so it only cancels out correctly
+            # when a real DEM elevation is subtracted).
+            if "mosaic.count" in df_daily.columns:
+                mosaic_count_unpacked = df_daily["mosaic.count"].apply(extract_val)
+                mosaic_count = pd.to_numeric(mosaic_count_unpacked, errors="coerce").to_numpy(dtype=np.float64)
+                invalid_dem = (mosaic_count <= 0) | np.isnan(mosaic_count)
+                n_invalid = int(np.count_nonzero(invalid_dem))
+                if n_invalid:
+                    log.info(
+                        f"ICESat-2: masking {n_invalid} of {len(dem_vals)} points "
+                        f"({100*n_invalid/len(dem_vals):.1f}%) where mosaic.count "
+                        "indicates zero valid DEM pixels were sampled "
+                        "(mosaic.median==0.0 fill value, not a real elevation)."
+                    )
+                dem_vals = np.where(invalid_dem, np.nan, dem_vals)
+            else:
+                # Fallback if mosaic.count isn't available: treat exact-zero
+                # as suspect, since it's implausible for 3DEP CONUS terrain
+                # to be exactly 0.0m elevation at these coordinates. This is
+                # a weaker heuristic than the count-based masking above and
+                # is only used if that column is missing.
+                log.warning(
+                    "ICESat-2: 'mosaic.count' not available; falling back to "
+                    "treating mosaic.median == 0.0 as invalid (a heuristic, "
+                    "not a confirmed fill-value check)."
+                )
+                dem_vals = np.where(dem_vals == 0.0, np.nan, dem_vals)
         else:
             log.warning("ICESat-2: 'mosaic.median' column not found in Parquet. Cannot compute snow depth.")
             return {}
@@ -1149,12 +1458,9 @@ def _regrid_icesat2(
         return {}
     
     # Calculate snow depth
+    # NaN dem_vals (masked above) will correctly propagate to NaN here,
+    # rather than leaving a spurious several-hundred-meter "snow depth."
     snow_depth_vals = h_mean - dem_vals
-    # snow_depth_vals = np.where(
-    #     (h_mean != 0.0) & (dem_vals != 0.0), 
-    #     h_mean - dem_vals, 
-    #     np.nan
-    # ) 
 
     # Create the source area definition for Pyresample from the flat arrays
     lons_da = xr.DataArray(lons, dims=["obs"])
@@ -1184,19 +1490,6 @@ def _regrid_icesat2(
 
     log.info("ICESat-2: Regridding 3DEP DEM...")
     rg_dem = regrid(da_dem, source_def, lis_area, method="mean")
-    
-    # ---------------------------------------------------------
-    # NEW DIAGNOSTICS: Inspect the 2D grid after regridding
-    # ---------------------------------------------------------
-    # grid_hli_valid = np.count_nonzero(~np.isnan(rg_h_mean.values))
-    # grid_snow_valid = np.count_nonzero(~np.isnan(rg_snow_depth.values))
-    # grid_snow_zeros = np.count_nonzero(rg_snow_depth.values == 0.0)
-    
-    # log.info(f"ICESat-2 Grid Diagnostics:")
-    # log.info(f"  -> Gridded h_mean pixels: {grid_hli_valid}")
-    # log.info(f"  -> Gridded snow pixels (total valid): {grid_snow_valid}")
-    # log.info(f"  -> Gridded snow pixels (exactly zero): {grid_snow_zeros}")
-    # ---------------------------------------------------------
 
     return {
         "icesat2_snow_depth": xr.DataArray(
@@ -1345,6 +1638,21 @@ def main() -> None:
         return
 
     # ---------------------------------------------------------
+    # [NEW] Authenticate with SlideRule Earth using a GitHub PAT
+    #
+    # Obtained once up front (prompted securely via getpass). The token
+    # is cached in-process and re-used for every SlideRule call for the
+    # rest of this run; get_github_pat() will transparently re-prompt
+    # later -- without any changes needed here -- if/when it expires.
+    # ---------------------------------------------------------
+    log.info("Authenticating with SlideRule Earth (GitHub personal access token)...")
+    try:
+        get_github_pat()
+    except Exception as e:
+        log.error(f"Failed to obtain a valid GitHub personal access token for SlideRule: {e}")
+        return
+        
+    # ---------------------------------------------------------
     # JAXA G-Portal SFTP authentication -- only needed when AMSR2 is requested
     # ---------------------------------------------------------
     sftp_fs = None
@@ -1390,8 +1698,12 @@ def main() -> None:
     # Pre-flight check: is the SlideRule API server reachable?
     # This also performs the one-time client initialization --
     # do not call icesat2.init() again later in the script.
+    #
+    # [CHANGED] Pass the GitHub PAT obtained above into init().
     # ---------------------------------------------------------
-    icesat2_enabled = _check_sliderule_availability("slideruleearth.io", verbose=True)
+    icesat2_enabled = _check_sliderule_availability(
+        "slideruleearth.io", verbose=True, github_token=get_github_pat()
+    )
     if not icesat2_enabled:
         print("\nWARNING: The SlideRule API server version check failed -- it does not appear to be reachable.")
         print("ICESat-2 ATL06 snow-depth/height data cannot be fetched without it.")
@@ -1530,15 +1842,43 @@ def main() -> None:
                 }
             }
             
-            # 4. Fetch virtually into memory
-            icesat2_df = icesat2.atl06p(parms)
-            
-            if len(icesat2_df) > 0:
+            # 4. Fetch virtually into memory, with retry on transient
+            # SlideRule server-side failures (e.g. "Unexpected termination
+            # of response" at the HTTP layer, or internally-inconsistent
+            # dataframes such as the "Length mismatch" error seen when a
+            # response is interrupted/truncated mid-transfer). Each
+            # attempt also goes through _sliderule_call_with_reauth(),
+            # so an expired/invalid GitHub PAT encountered mid-retry will
+            # still trigger a fresh prompt + re-init before the next try.
+            max_atl06_attempts = 3
+            atl06_retry_delay_s = 5
+            icesat2_df = None
+            for attempt in range(1, max_atl06_attempts + 1):
+                try:
+                    icesat2_df = _sliderule_call_with_reauth(icesat2.atl06p, parms)
+                    if len(icesat2_df) > 0:
+                        icesat2_df['lon'] = icesat2_df.geometry.x
+                        icesat2_df['lat'] = icesat2_df.geometry.y
+                    break  # success (even if it's a legitimately empty result)
+                except Exception as e:
+                    if attempt == max_atl06_attempts:
+                        log.error(
+                            f"ICESat-2 fetch/processing failed for {date_str} after "
+                            f"{max_atl06_attempts} attempts: {e}"
+                        )
+                        import traceback
+                        log.error(traceback.format_exc())
+                        icesat2_df = None
+                        break
+                    log.warning(
+                        f"ICESat-2 fetch/processing attempt {attempt}/{max_atl06_attempts} "
+                        f"failed for {date_str}: {e}. Retrying in {atl06_retry_delay_s}s..."
+                    )
+                    time.sleep(atl06_retry_delay_s)
+
+            if icesat2_df is not None and len(icesat2_df) > 0:
                 log.info(f"SlideRule returned {len(icesat2_df)} observations for {date_str}.")
-                
-                icesat2_df['lon'] = icesat2_df.geometry.x
-                icesat2_df['lat'] = icesat2_df.geometry.y
-                
+                   
                 icesat2_vars = _regrid_icesat2(
                     icesat2_df,
                     lis_area,
@@ -1548,8 +1888,10 @@ def main() -> None:
                 if icesat2_vars:
                     data_vars.update(icesat2_vars)
                     found_any_data = True
-            else:
+            elif icesat2_df is not None:
                 log.info(f"ICESat-2: No SlideRule observations found for {date_str}.")
+            # else: icesat2_df is None -> all retries failed; already logged above,
+            # the daily loop continues with dummy ICESat-2 vars for this date.
                 
         except Exception as e:
             log.error(f"Failed to virtually fetch or process SlideRule data for {date_str}: {e}")
