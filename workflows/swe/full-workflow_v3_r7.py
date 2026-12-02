@@ -500,11 +500,11 @@ import h5py
 def _build_amsr2_grid_coords(data_shape: tuple[int, int]):
     """
     Build lat/lon coordinate arrays for the AMSR2 L3 0.1deg global EQR grid.
-    (unchanged -- see prior confirmation against the validated Icechunk pipeline)
+    Kept in float64: float32 would round the cell centers by up to ~1.3 m.
     """
     nrows, ncols = data_shape
-    lat_data = np.linspace(89.95, -89.95, nrows).astype("float32")
-    lon_data = np.linspace(0.05, 359.95, ncols).astype("float32")
+    lat_data = np.linspace(89.95, -89.95, nrows)
+    lon_data = np.linspace(0.05, 359.95, ncols)
     return lat_data, lon_data
 
 
@@ -696,14 +696,8 @@ def _regrid_amsr2(
         log.error(f"AMSR2: Error reading HDF5 via SFTP: {e}")
         return {}
 
-    def _fix_lon_wrap(da):
-        if 'lon' in da.coords and da.lon.max() > 180:
-            return da.assign_coords(lon=(((da.lon + 180) % 360) - 180)).sortby("lon")
-        return da
-
-    da_mean = _fix_lon_wrap(da_mean)
-    if da_std is not None:
-        da_std = _fix_lon_wrap(da_std)
+    # Longitudes stay 0..360: the regridder is periodic, and converting them to
+    # -180..180 rounds them again, shifting cell centers slightly.
 
     log.info("AMSR2: Preparing weights and regridding...")
 
